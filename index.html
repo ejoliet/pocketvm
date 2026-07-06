@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0d1117">
+<title>pocketvm — Linux in your browser</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/xterm/5.3.0/xterm.min.css">
+<style>
+  /* AIDEV-NOTE: single-file UI on purpose; no build step, static hosting only */
+  :root { --bg:#0d1117; --fg:#c9d1d9; --accent:#2f81f7; --bar:#161b22; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%;
+    padding-bottom: env(safe-area-inset-bottom); }
+  header { display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    background: var(--bar); font-size: 13px; }
+  header .title { font-weight: 600; }
+  header .status { color: #8b949e; flex: 1; text-align: right;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #term { flex: 1; min-height: 0; padding: 4px; }
+  #keys { display: flex; gap: 6px; padding: 6px 8px; background: var(--bar);
+    overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  button { background: #21262d; color: var(--fg); border: 1px solid #30363d;
+    border-radius: 6px; padding: 8px 12px; font-size: 13px; flex: 0 0 auto;
+    touch-action: manipulation; }
+  button:active { background: #30363d; }
+  button.armed { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #menu { position: absolute; top: 40px; right: 8px; background: var(--bar);
+    border: 1px solid #30363d; border-radius: 8px; padding: 6px; display: none;
+    flex-direction: column; gap: 6px; z-index: 10; }
+  #menu.open { display: flex; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span class="title">pocketvm</span>
+    <span class="status" id="status">loading…</span>
+    <button id="menu-btn">☰</button>
+  </header>
+  <div id="menu">
+    <button data-act="save">Save state</button>
+    <button data-act="restore">Restore state</button>
+    <button data-act="reset">Fresh boot</button>
+    <button data-act="wipe">Wipe saved state</button>
+  </div>
+  <div id="term"></div>
+  <div id="keys">
+    <button data-k="esc">Esc</button>
+    <button data-k="tab">Tab</button>
+    <button data-k="ctrl" id="ctrl-key">Ctrl</button>
+    <button data-k="up">↑</button>
+    <button data-k="down">↓</button>
+    <button data-k="left">←</button>
+    <button data-k="right">→</button>
+    <button data-k="pipe">|</button>
+    <button data-k="dash">-</button>
+    <button data-k="tilde">~</button>
+    <button data-k="slash">/</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xterm/5.3.0/xterm.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xterm-addon-fit/0.8.0/xterm-addon-fit.min.js"></script>
+<script src="lib/libv86.js"></script>
+<script>
+"use strict";
+// AIDEV-NOTE: pocketvm core. v86 boots a Buildroot bzimage; the guest serial
+// console (ttyS0) is bridged to xterm.js. Zero backend: static files only.
+
+const $ = (s) => document.querySelector(s);
+const status = (t) => { $("#status").textContent = t; };
+
+// ---- config (URL params: ?mem=256&image=images/other.bin) ----
+const params = new URLSearchParams(location.search);
+const MEM_MB = Math.min(1024, parseInt(params.get("mem") || "128", 10));
+const IMAGE  = params.get("image") || "images/buildroot-bzimage68.bin";
+
+// ---- terminal ----
+const term = new Terminal({
+  cursorBlink: true,
+  fontSize: 14,
+  fontFamily: "Menlo, Consolas, monospace",
+  theme: { background: "#0d1117" },
+  scrollback: 3000,
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open($("#term"));
+fit.fit();
+addEventListener("resize", () => fit.fit());
+// iOS soft keyboard resizes the visual viewport, not the window
+if (window.visualViewport) visualViewport.addEventListener("resize", () => fit.fit());
+
+// ---- IndexedDB state persistence ----
+// AIDEV-NOTE: save_state() returns an ArrayBuffer; stored as-is under one key.
+const DB = "pocketvm", STORE = "state", KEY = "snapshot";
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbPut(buf) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(buf, KEY);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+async function idbGet() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const rq = db.transaction(STORE).objectStore(STORE).get(KEY);
+    rq.onsuccess = () => res(rq.result || null);
+    rq.onerror = () => rej(rq.error);
+  });
+}
+async function idbDel() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).delete(KEY);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+
+// ---- emulator lifecycle ----
+let emulator = null;
+let ctrlArmed = false;
+
+function boot(initialState) {
+  if (emulator) { try { emulator.destroy(); } catch (e) {} emulator = null; }
+  term.reset();
+  status(initialState ? "restoring…" : "booting… (10–30 s first time)");
+
+  const opts = {
+    wasm_path: "lib/v86.wasm",
+    memory_size: MEM_MB * 1024 * 1024,
+    vga_memory_size: 2 * 1024 * 1024,
+    bios: { url: "bios/seabios.bin" },
+    vga_bios: { url: "bios/vgabios.bin" },
+    bzimage: { url: IMAGE },
+    cmdline: "console=ttyS0 tsc=reliable mitigations=off random.trust_cpu=on",
+    filesystem: {},          // empty 9p fs; lets the guest mount host-shared files later
+    disable_speaker: true,
+    disable_mouse: true,
+    autostart: true,
+  };
+  if (initialState) opts.initial_state = { buffer: initialState };
+
+  emulator = new V86(opts);
+
+  emulator.add_listener("serial0-output-byte", (byte) => {
+    term.write(Uint8Array.of(byte));
+  });
+  emulator.add_listener("emulator-started", () => status(`running · ${MEM_MB} MB`));
+  emulator.add_listener("download-progress", (p) => {
+    if (p.total) status(`fetching ${p.file_name.split("/").pop()} ${(100 * p.loaded / p.total) | 0}%`);
+  });
+}
+
+// keyboard → guest serial
+term.onData((data) => {
+  if (!emulator) return;
+  if (ctrlArmed && data.length === 1) {
+    // AIDEV-NOTE: map next printable key to its control code (a→^A etc.)
+    emulator.serial0_send(String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f));
+    armCtrl(false);
+    return;
+  }
+  emulator.serial0_send(data);
+});
+
+// ---- quick keys (essential on iPhone/iPad) ----
+const SEQ = {
+  esc: "\x1b", tab: "\t",
+  up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D",
+  pipe: "|", dash: "-", tilde: "~", slash: "/",
+};
+function armCtrl(on) {
+  ctrlArmed = on;
+  $("#ctrl-key").classList.toggle("armed", on);
+}
+$("#keys").addEventListener("click", (e) => {
+  const k = e.target.dataset && e.target.dataset.k;
+  if (!k || !emulator) return;
+  if (k === "ctrl") { armCtrl(!ctrlArmed); }
+  else { emulator.serial0_send(SEQ[k]); }
+  term.focus();   // keep soft keyboard up
+});
+
+// tapping the terminal summons the soft keyboard (xterm's hidden textarea)
+$("#term").addEventListener("click", () => term.focus());
+
+// ---- menu actions ----
+$("#menu-btn").addEventListener("click", () => $("#menu").classList.toggle("open"));
+$("#menu").addEventListener("click", async (e) => {
+  const act = e.target.dataset && e.target.dataset.act;
+  if (!act) return;
+  $("#menu").classList.remove("open");
+  try {
+    if (act === "save") {
+      status("saving…");
+      const buf = await emulator.save_state();
+      await idbPut(buf);
+      status(`saved · ${(buf.byteLength / 1048576).toFixed(1)} MB`);
+    } else if (act === "restore") {
+      const buf = await idbGet();
+      if (!buf) { status("no saved state"); return; }
+      boot(buf);
+    } else if (act === "reset") {
+      boot(null);
+    } else if (act === "wipe") {
+      await idbDel();
+      status("saved state wiped");
+    }
+  } catch (err) {
+    status("error: " + err.message);
+    console.error(err);
+  }
+});
+
+// ---- start: resume if a snapshot exists, else fresh boot ----
+idbGet().then((buf) => boot(buf || null)).catch(() => boot(null));
+</script>
+</body>
+</html>
